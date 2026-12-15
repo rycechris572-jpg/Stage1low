@@ -313,6 +313,9 @@ local Settings = {
 	farDelay = 0,
 	forceEndlag = false,
 	loopDash = false,
+	loopUppercut = true,
+	loopLethal = false,
+	loopLethalDelay = 50,
 	loopPrecision = 100,
 	loopFlick = 0,
 	loopDelay = 70,
@@ -382,6 +385,7 @@ local function loadConfig()
 	Settings.farDelay = math.clamp(Settings.farDelay, 0, 300)
 	Settings.shoveDelay = math.clamp(Settings.shoveDelay, 50, 400)
 	Settings.consecChance = math.clamp(Settings.consecChance, 0, 100)
+	Settings.loopLethalDelay = math.clamp(Settings.loopLethalDelay, 0, 200)
 	Settings.loopPrecision = math.clamp(Settings.loopPrecision, 1, 100)
 	Settings.loopFlick = math.clamp(Settings.loopFlick, 0, 360)
 	Settings.loopDelay = math.clamp(Settings.loopDelay, 0, 100)
@@ -2166,6 +2170,14 @@ local LOOP_START_IDS = {
 	[10503381238] = true,
 	[13379003796] = true,
 }
+-- The Lethal Whirlwind Stream animation: its own trigger, and how long a ForceField may last before the dash is dropped.
+local LOOP_LETHAL_ID = 12296113986
+local LOOP_LETHAL_WAIT = 2.5
+
+-- The wait before the ForceField check, less your ping, and the short beat after it ends.
+local LOOP_LETHAL_LEAD = 0.1
+local LOOP_LETHAL_SETTLE = 0.02
+
 local LOOP_KEEP_IDS = {
 	[10479335397] = true,
 	[13380255751] = true,
@@ -2295,14 +2307,15 @@ end
 ---@param enemy Model
 ---@param targetRoot BasePart
 ---@param targetHumanoid Humanoid
-function LoopDash.run(enemy, targetRoot, targetHumanoid)
+---@param preDelay number? Seconds before the jump; the jump wait by default.
+function LoopDash.run(enemy, targetRoot, targetHumanoid, preDelay)
 	local humanoid = LoopDash.humanoid
 
 	LoopDash.busy = true
 
 	local lock = nil
 	local ok, err = pcall(function()
-		task.wait(LOOP_JUMP_WAIT)
+		task.wait(preDelay or LOOP_JUMP_WAIT)
 
 		local root = LoopDash.root
 		if Settings.loopJump then
@@ -2398,11 +2411,31 @@ function LoopDash.target()
 	return enemy, root, humanoid
 end
 
----One of your animations started: an uppercut starts the dash.
+---Whether the dash may still go ahead after a wait.
+---@param character Model
+---@param enemy Model
+---@return boolean
+function LoopDash.stillValid(character, enemy)
+	return Settings.loopDash
+		and not LoopDash.busy
+		and not LoopDash.off
+		and LoopDash.character == character
+		and os.clock() >= LoopDash.cooldownUntil
+		and enemy.Parent ~= nil
+end
+
+---One of your animations started: an uppercut or Lethal Whirlwind Stream starts the dash, each when its own trigger is
+---on. The uppercut dashes a fixed time after it began; Lethal dashes once its ForceField is gone, plus the delay set.
 ---@param track AnimationTrack
 function LoopDash.onTrack(track)
 	local id = trackId(track)
-	if not (id and LOOP_START_IDS[id]) or not Settings.loopDash or LoopDash.busy then
+	if not id or not Settings.loopDash or LoopDash.busy then
+		return
+	end
+
+	local uppercut = LOOP_START_IDS[id] == true and Settings.loopUppercut
+	local lethal = id == LOOP_LETHAL_ID and Settings.loopLethal
+	if not uppercut and not lethal then
 		return
 	end
 
@@ -2413,16 +2446,34 @@ function LoopDash.onTrack(track)
 	end
 
 	local distance = (LoopDash.root.Position - targetRoot.Position).Magnitude
-	task.wait(math.max(0, LOOP_LEAD - LoopDash.ping()))
+	if distance > LOOP_RANGE then
+		return
+	end
 
-	if distance > LOOP_RANGE
-		or not Settings.loopDash
-		or LoopDash.busy
-		or LoopDash.off
-		or LoopDash.character ~= character
-		or os.clock() < LoopDash.cooldownUntil
-		or not enemy.Parent
-	then
+	if uppercut then
+		task.wait(math.max(0, LOOP_LEAD - LoopDash.ping()))
+		if not LoopDash.stillValid(character, enemy) then
+			return
+		end
+
+		LoopDash.run(enemy, targetRoot, targetHumanoid)
+		return
+	end
+
+	-- Lethal: a short lead, then the dash waits for the ForceField it gives you to end, and goes ahead once that
+	-- wait is over, ended or timed out.
+	task.wait(math.max(0, LOOP_LETHAL_LEAD - LoopDash.ping()))
+	if not LoopDash.stillValid(character, enemy) then
+		return
+	end
+
+	local startedAt = os.clock()
+	repeat
+		runService.Heartbeat:Wait()
+	until not character:FindFirstChildOfClass("ForceField") or os.clock() - startedAt >= LOOP_LETHAL_WAIT
+
+	task.wait(LOOP_LETHAL_SETTLE + Settings.loopLethalDelay / 1000)
+	if not LoopDash.stillValid(character, enemy) then
 		return
 	end
 
@@ -3250,6 +3301,9 @@ local function buildMenu()
 	local loopGroup = group(loopBody, function()
 		return Settings.loopDash
 	end)
+	toggle(loopGroup, "Uppercut trigger", "Start the dash after your uppercut", "loopUppercut")
+	toggle(loopGroup, "Lethal trigger", "Start the dash after Lethal Whirlwind Stream, once its ForceField ends", "loopLethal")
+	slider(loopGroup, "Lethal pre-delay", "Extra wait after the ForceField ends", "loopLethalDelay", 0, 200, 10, milliseconds)
 	slider(loopGroup, "Precision", "How much of each turn toward the enemy is taken", "loopPrecision", 1, 100, 1, percent)
 	slider(loopGroup, "First flick angle", "Turn before the dash", "loopFlick", 0, 360, 1, degrees)
 	slider(loopGroup, "Second flick delay", "Extra wait before the turn tracking", "loopDelay", 0, 100, 10, milliseconds)
