@@ -314,6 +314,9 @@ local Settings = {
 	shoveDelay = 100,
 	consecBlock = false,
 	consecChance = 100,
+	-- Move coverage: learn an unknown move once it keeps hitting us, and the names learned so far (comma free, | apart).
+	learnMoves = true,
+	learnedMoves = "",
 	-- Whitelist: ignore friends, and the players switched on by hand (user ids, comma separated).
 	whitelistFriends = false,
 	whitelist = "",
@@ -952,6 +955,229 @@ end
 
 local AutoBlock = { barrages = {}, afters = {} }
 
+-- Move coverage. What the game puts into an enemy's character is listed, and each name is classified by what it does
+-- to us: an unknown marker that keeps hitting us with no NoBlock on the enemy is a blockable ability and is added to
+-- Auto Block. One that carried NoBlock is unblockable and is never learned. What is still unknown stays on the report.
+
+local COVERAGE_WINDOW = 0.9
+local COVERAGE_PROMOTE_HITS = 3
+local COVERAGE_MAX_NAMES = 300
+local COVERAGE_RECENT = 6
+
+local Coverage = { names = {}, count = 0, countsAt = -1, cached = nil }
+
+---Whether an instance in a character could be a move marker at all, and not a part, accessory or the like.
+---@param instance Instance
+---@return boolean
+local function isMarker(instance)
+	return not (
+		instance:IsA("BasePart")
+		or instance:IsA("Accessory")
+		or instance:IsA("Humanoid")
+		or instance:IsA("Clothing")
+		or instance:IsA("ShirtGraphic")
+		or instance:IsA("BodyColors")
+		or instance:IsA("CharacterMesh")
+		or instance:IsA("Highlight")
+		or instance:IsA("Animator")
+		or instance:IsA("Script")
+		or instance:IsA("Sound")
+	)
+end
+
+---The list entry of one marker name.
+---@param name string
+---@return table?
+local function coverageEntry(name)
+	local item = Coverage.names[name]
+	if not item then
+		if Coverage.count >= COVERAGE_MAX_NAMES then
+			return nil
+		end
+
+		item = {
+			name = name,
+			seen = 0,
+			near = 0,
+			hits = 0,
+			noBlock = 0,
+			known = (STATUS_KIND[name] or IGNORE_LOCAL[name] or IGNORE_ENEMY[name] or IGNORE_M1[name]) ~= nil,
+			learned = false,
+		}
+		Coverage.names[name] = item
+		Coverage.count = Coverage.count + 1
+	end
+
+	return item
+end
+
+---Note a marker that appeared in an enemy's character.
+---@param record table
+---@param instance Instance
+function Coverage.note(record, instance)
+	if instance.Parent ~= record.model or not isMarker(instance) then
+		return
+	end
+
+	local item = coverageEntry(instance.Name)
+	if not item then
+		return
+	end
+
+	item.seen = item.seen + 1
+
+	-- Only an unknown name can be learned from, and only while its owner is near enough to matter.
+	if item.known or item.learned or not Settings.learnMoves or not record.root then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos or (record.root.Position - myPos).Magnitude > Settings.chaseRange + 4 then
+		return
+	end
+
+	item.near = item.near + 1
+
+	local list = record.recentMoves
+	if not list then
+		list = {}
+		record.recentMoves = list
+	end
+
+	table.insert(list, { item = item, at = os.clock() })
+	if #list > COVERAGE_RECENT then
+		table.remove(list, 1)
+	end
+end
+
+---Add a move to Auto Block as a blockable ability and keep it across sessions.
+---@param item table
+function Coverage.learn(item)
+	item.learned = true
+	STATUS_KIND[item.name] = "ABILITY"
+
+	local names = {}
+	for name in string.gmatch(Settings.learnedMoves, "[^|]+") do
+		table.insert(names, name)
+	end
+
+	if not table.find(names, item.name) then
+		table.insert(names, item.name)
+	end
+
+	Settings.learnedMoves = table.concat(names, "|")
+	saveConfig()
+end
+
+---Put the moves learned in an earlier session back.
+function Coverage.restore()
+	for name in string.gmatch(Settings.learnedMoves, "[^|]+") do
+		local item = coverageEntry(name)
+		if item then
+			item.learned = true
+			STATUS_KIND[name] = STATUS_KIND[name] or "ABILITY"
+		end
+	end
+end
+
+---Our health dropped: when exactly one enemy near us put an unknown marker on a moment ago, that marker hit us.
+---@param now number
+function Coverage.hurt(now)
+	if not Settings.learnMoves then
+		return
+	end
+
+	local owner, newest = nil, nil
+	for _, record in pairs(Enemies.byModel) do
+		local list = record.recentMoves
+		if list and record.alive and #list > 0 then
+			local last = list[#list]
+			if now - last.at <= COVERAGE_WINDOW and not last.hit then
+				-- Two enemies at once: there is no telling whose it was.
+				if owner then
+					return
+				end
+
+				owner, newest = record, last
+			end
+		end
+	end
+
+	if not owner then
+		return
+	end
+
+	newest.hit = true
+
+	local item = newest.item
+	item.hits = item.hits + 1
+	if owner.model:FindFirstChild("NoBlock") then
+		item.noBlock = item.noBlock + 1
+	end
+
+	if not item.learned and item.noBlock == 0 and item.hits >= COVERAGE_PROMOTE_HITS and item.hits * 2 >= item.near then
+		Coverage.learn(item)
+	end
+end
+
+---How the names seen so far divide up: learned, unsupported, unblockable and the known ones.
+---@return table
+function Coverage.counts()
+	local now = os.clock()
+	if Coverage.cached and now - Coverage.countsAt < 0.5 then
+		return Coverage.cached
+	end
+
+	local counts = { learned = 0, unsupported = 0, unblockable = 0, known = 0 }
+	for _, item in pairs(Coverage.names) do
+		if item.learned then
+			counts.learned = counts.learned + 1
+		elseif item.known then
+			counts.known = counts.known + 1
+		elseif item.noBlock > 0 then
+			counts.unblockable = counts.unblockable + 1
+		else
+			counts.unsupported = counts.unsupported + 1
+		end
+	end
+
+	Coverage.cached, Coverage.countsAt = counts, now
+	return counts
+end
+
+---The report: every name that is not known, with what we saw of it.
+---@return string
+function Coverage.report()
+	local groups = { LEARNED = {}, UNBLOCKABLE = {}, UNSUPPORTED = {} }
+	for name, item in pairs(Coverage.names) do
+		local group = item.learned and "LEARNED" or (item.known and nil) or (item.noBlock > 0 and "UNBLOCKABLE") or "UNSUPPORTED"
+		if group then
+			table.insert(groups[group], string.format("%s  seen %d  near %d  hits %d  noblock %d", name, item.seen, item.near, item.hits, item.noBlock))
+		end
+	end
+
+	local lines = {}
+	for _, group in ipairs({ "UNSUPPORTED", "LEARNED", "UNBLOCKABLE" }) do
+		table.sort(groups[group])
+		table.insert(lines, string.format("-- %s (%d)", group, #groups[group]))
+		for _, line in ipairs(groups[group]) do
+			table.insert(lines, line)
+		end
+	end
+
+	return table.concat(lines, "\n")
+end
+
+---Copy the report and print it.
+function Coverage.copy()
+	local report = Coverage.report()
+	if setclipboard then
+		pcall(setclipboard, report)
+	end
+
+	print(report)
+end
+
 -- When our health last dropped. A block that held costs none, so a drop means a hit got through.
 local Self = { health = nil, hurtAt = -1 }
 
@@ -963,6 +1189,7 @@ local function watchHealth(now)
 	local health = humanoid and humanoid.Health
 	if health and Self.health and health < Self.health - 0.01 then
 		Self.hurtAt = now
+		Coverage.hurt(now)
 	end
 
 	Self.health = health
@@ -1320,7 +1547,7 @@ local function onStatus(record, instance)
 	local kind = STATUS_KIND[instance.Name]
 	local dashRange = Settings.dashPredict and distance <= FAR_DASH_RANGE
 
-	if kind ~= "M1" and kind ~= "INTERRUPT" and kind ~= "BARRAGE" and not dashRange then
+	if kind ~= "M1" and kind ~= "INTERRUPT" and kind ~= "BARRAGE" and kind ~= "ABILITY" and not dashRange then
 		return
 	end
 
@@ -1342,6 +1569,12 @@ local function onStatus(record, instance)
 	elseif kind == "BARRAGE" then
 		if Settings.barrageBlock and distance <= BARRAGE_RANGE then
 			startBarrage(record, now)
+		end
+	elseif kind == "ABILITY" then
+		-- A learned blockable ability: blocked like a swing, unless the game marks this one as unblockable.
+		if (near or moving) and not record.model:FindFirstChild("NoBlock") then
+			pulse(record, Settings.blockHold / 1000, now)
+			noteAnswer(record, "BLOCK", "ability")
 		end
 	elseif dash then
 		pulse(record, DASH_HOLD, now)
@@ -1617,6 +1850,7 @@ function Enemies.add(model)
 
 		-- What the game puts into the fighter's character says what it is doing, before its animation shows.
 		table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
+			Coverage.note(record, instance)
 			onStatus(record, instance)
 		end))
 	end)
@@ -2552,6 +2786,32 @@ local function buildMenu()
 		menuLabel.Text = Settings.menuKey
 	end)
 
+	local coverage = section(settings, 1, "Move coverage")
+	toggle(coverage, "Learn from hits", "Adds an unknown move once it keeps hitting you", "learnMoves")
+	readout(coverage, "Learned moves", nil, function()
+		return tostring(Coverage.counts().learned)
+	end)
+	readout(coverage, "Unsupported", "Unknown moves not learned yet", function()
+		return tostring(Coverage.counts().unsupported)
+	end)
+	readout(coverage, "Unblockable", "Moves that carried NoBlock", function()
+		return tostring(Coverage.counts().unblockable)
+	end)
+	local reportRow = row(coverage, "Move report", "Copies the moves still unsupported", 96)
+	local reportButton = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(80, 26),
+		BackgroundColor3 = TRACK,
+		Text = "Copy",
+		TextColor3 = TEXT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		AutoButtonColor = true,
+	}, reportRow)
+	create("UICorner", { CornerRadius = UDim.new(0, 6) }, reportButton)
+	table.insert(connections, reportButton.Activated:Connect(Coverage.copy))
+
 	local activity = section(settings, 2, "Activity")
 	readout(activity, "Blocks", nil, function()
 		return tostring(Stats.blocks)
@@ -2710,6 +2970,7 @@ end
 ---Start the script.
 local function initialize()
 	loadConfig()
+	Coverage.restore()
 	Stage1Low.screen = buildMenu()
 	Whitelist.start()
 	table.insert(connections, runService.Heartbeat:Connect(onHeartbeat))
