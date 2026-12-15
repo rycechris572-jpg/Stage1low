@@ -1,4 +1,4 @@
--- stage1low: side dash M1, consecutive block, shove M1 and the whitelist.
+-- stage1low: side dash M1, consecutive block, shove M1 and the whitelist, with the KittyWare hub's Auto Block.
 
 -- Check for table that is shared between executions.
 if not shared then
@@ -301,6 +301,7 @@ local Settings = {
 	barrageBlock = true,
 	dashPredict = false,
 	interruptM1 = true,
+	faceAttacker = true,
 	autoM1 = false,
 	sideM1 = false,
 	closeMode = true,
@@ -949,7 +950,7 @@ end
 
 -- Auto Block.
 
-local AutoBlock = { barrages = {}, follows = {}, watches = {}, threats = {}, swings = {} }
+local AutoBlock = { barrages = {}, afters = {} }
 
 -- When our health last dropped. A block that held costs none, so a drop means a hit got through.
 local Self = { health = nil, hurtAt = -1 }
@@ -1068,365 +1069,243 @@ local function noteAnswer(record, kind, zone)
 	pushLog({ at = os.time(), name = record.model.Name, kind = kind, zone = zone })
 end
 
----Answer a block with an M1 once the enemy's swing is over: after the hold, and once the enemy has no swing on, or
----when it has waited FOLLOW_PATIENCE for that.
----@param record table
----@param dueAt number
-local function queueFollow(record, dueAt)
-	if not Settings.autoM1 then
+-- Auto Block, as the KittyWare hub does it. The game puts a marker into a fighter's character while it does something:
+-- M1ing for a swing, the name of the move for the rest. Each marker is answered the moment it appears.
+
+-- Turning to face the enemy while block is up, since block only covers the front.
+local Face = { target = nil, untilAt = 0, restore = false }
+
+---@return Humanoid?
+local function selfHumanoid()
+	local character = localPlayer.Character
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+---Face an enemy for this long. The character stops turning by itself meanwhile.
+---@param root BasePart?
+---@param seconds number
+---@param now number
+function Face.start(root, seconds, now)
+	if not Settings.faceAttacker or not root then
 		return
 	end
 
-	AutoBlock.follows[record] = { armedAt = os.clock(), dueAt = dueAt, patientUntil = dueAt + FOLLOW_PATIENCE, expiresAt = dueAt + FOLLOW_WINDOW }
-end
-
----Send the M1s that are due. One waits while any other swing is being blocked and while the enemy still swings, and is
----dropped when the enemy leaves, dies or goes out of reach, or its window ends.
----@param now number
-local function stepFollows(now)
-	local myPos = getSelf()
-	for record, item in pairs(AutoBlock.follows) do
-		local gone = not myPos
-			or not Settings.autoBlock
-			or not Settings.autoM1
-			or not record.alive
-			or not record.root.Parent
-			or record.humanoid.Health <= 0
-			or now > item.expiresAt
-			-- A hit that got through means the block did not hold, and the enemy's string is still going.
-			or Self.hurtAt >= item.armedAt
-
-		if not gone then
-			gone = not inBlockReach(record.root, myPos, (record.root.Position - myPos).Magnitude)
-		end
-
-		if gone then
-			AutoBlock.follows[record] = nil
-		elseif now >= item.dueAt and not Block.holding and (now >= item.patientUntil or not record.model:FindFirstChild("M1ing")) then
-			if not canM1(record) then
-				AutoBlock.follows[record] = nil
-			elseif sendM1(M1_HOLD) then
-				AutoBlock.follows[record] = nil
-				noteAnswer(record, "AFTER", "M1")
-			end
+	Face.target = root
+	Face.untilAt = math.max(Face.untilAt, now + seconds)
+	if not Face.restore then
+		local humanoid = selfHumanoid()
+		if humanoid then
+			Face.restore = true
+			humanoid.AutoRotate = false
 		end
 	end
 end
 
----A barrage began inside its range and aimed at us: block is held while it lasts. It ends when the marker is gone,
----when the enemy's move can no longer be blocked, when the enemy leaves, or once its slow is not there after the grace.
----@param record table
----@param status Instance
+---Stop facing and let the character turn by itself again.
+function Face.stop()
+	Face.target = nil
+	Face.untilAt = 0
+	if Face.restore then
+		Face.restore = false
+		local humanoid = selfHumanoid()
+		if humanoid and humanoid.Health > 0 then
+			humanoid.AutoRotate = true
+		end
+	end
+end
+
+---Turn toward the enemy this frame.
 ---@param now number
-local function startBarrage(record, status, now)
-	if AutoBlock.barrages[status] then
+function Face.step(now)
+	local target = Face.target
+	if not target then
 		return
 	end
 
-	local entry = { record = record, status = status, startedAt = now, owner = {}, over = false }
-	entry.connection = status.AncestryChanged:Connect(function(_, parent)
-		if not parent then
-			entry.over = true
-			Block.cut(entry.owner, os.clock())
-		end
-	end)
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if now >= Face.untilAt or not root or not target.Parent then
+		Face.stop()
+		return
+	end
 
-	AutoBlock.barrages[status] = entry
-	Block.hold(entry.owner, CONSEC_RENEW, now)
-	noteAnswer(record, "BARRAGE", "block")
-end
-
----Keep every barrage's block up, and finish the ones that are over. A barrage that ended because the enemy's move
----could not be blocked, or because it left, is answered with an M1 when that is on and it is close.
----@param now number
----@param myPos Vector3?
-local function stepBarrages(now, myPos)
-	for status, entry in pairs(AutoBlock.barrages) do
-		local record = entry.record
-		local done, answer = false, false
-		local distance = myPos and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude or math.huge
-
-		if
-			entry.over
-			or not Settings.autoBlock
-			or not Settings.barrageBlock
-			or not myPos
-			or not record.alive
-			or record.humanoid.Health <= 0
-			or now - entry.startedAt > BARRAGE_CAP
-		then
-			done = true
-		elseif record.model:FindFirstChild("NoBlock") or distance >= BARRAGE_RANGE + BARRAGE_LEAVE then
-			done, answer = true, true
-		elseif now - entry.startedAt >= BARRAGE_GRACE and not record.model:FindFirstChild("Slowed") then
-			done = true
-		else
-			Block.keep(entry.owner, CONSEC_RENEW, now)
-		end
-
-		if done then
-			entry.connection:Disconnect()
-			Block.cut(entry.owner, now)
-			AutoBlock.barrages[status] = nil
-
-			if answer and distance <= Settings.blockRange then
-				queueFollow(record, now)
-			end
-		end
+	local aim = Vector3.new(target.Position.X, root.Position.Y, target.Position.Z)
+	if (aim - root.Position).Magnitude > 0.1 then
+		root.CFrame = CFrame.new(root.Position, aim)
 	end
 end
 
----Let go of everything Auto Block holds.
-function AutoBlock.reset()
-	for status, entry in pairs(AutoBlock.barrages) do
-		entry.connection:Disconnect()
-		AutoBlock.barrages[status] = nil
-	end
-
-	table.clear(AutoBlock.follows)
-	table.clear(AutoBlock.watches)
-	table.clear(AutoBlock.swings)
-
-	for index = #AutoBlock.threats, 1, -1 do
-		AutoBlock.threats[index] = nil
-	end
-end
-
----Whether an enemy at this distance counts as swinging at us: aimed at us inside the block range, or coming at us
----inside the chase range.
----@param root BasePart
----@param myPos Vector3
----@param distance number
----@return boolean
-local function inSwingReach(root, myPos, distance)
-	if distance <= Settings.blockRange and isAimedAt(root, myPos, distance) then
-		return true
-	end
-
-	return distance <= Settings.chaseRange and movingToward(root, myPos)
-end
-
----Whether this is the first signal of this swing. The marker and the animation of one swing both reach us, a moment
----apart; the swing is answered and counted once.
+---Whether an enemy is playing one of the two side dash animations.
 ---@param record table
----@param startedAt number
 ---@return boolean
-local function firstOfSwing(record, startedAt)
-	if record.swingAt and math.abs(startedAt - record.swingAt) < SWING_DEDUPE then
-		return false
-	end
-
-	record.swingAt = startedAt
-	return true
-end
-
----Block a swing the enemy has made, from the marker. The hold is this swing's own, so it never cuts another's short.
----It lasts at least the Hold setting, and then for as long as the marker stays on the enemy.
----@param record table
----@param startedAt number
----@param now number
----@param status Instance?
-local function blockSwing(record, startedAt, now, status)
-	local hold = Settings.blockHold / 1000 + pingLead(now)
-	Block.hold(record, hold, now, hold)
-
-	if status then
-		AutoBlock.swings[status] = { record = record, startedAt = now }
-	end
-
-	if firstOfSwing(record, startedAt) then
-		noteAnswer(record, "BLOCK", "M1")
-		queueFollow(record, now + hold)
-	end
-end
-
----Keep block up for every swing whose marker is still on the enemy, and let go of it a moment after the marker goes.
----@param now number
----@param myPos Vector3?
-local function stepSwings(now, myPos)
-	for status, item in pairs(AutoBlock.swings) do
-		local record = item.record
-		local over = not myPos
-			or not Settings.autoBlock
-			or not record.alive
-			or not record.root.Parent
-			or record.humanoid.Health <= 0
-			or now - item.startedAt >= SWING_MARKER_CAP
-			or (record.root.Position - myPos).Magnitude > Settings.chaseRange + RELEASE_PAST
-
-		if over then
-			AutoBlock.swings[status] = nil
-			Block.cut(record, now)
-		elseif status.Parent then
-			Block.extend(record, SWING_MARKER_STEP + pingLead(now), now)
-		else
-			AutoBlock.swings[status] = nil
-			Block.extend(record, HOLD_MARGIN + pingLead(now), now)
+local function playingSideDash(record)
+	for _, track in ipairs(record.humanoid:GetPlayingAnimationTracks()) do
+		local id = trackId(track)
+		if id and SIDE_IDS[id] then
+			return true
 		end
-	end
-end
-
----Judge the swings that began out of reach every frame: one that is still active when we come into reach, or turn into
----its aim, is blocked on that frame. This is the case of running in on a fighter who has already swung.
----@param now number
----@param myPos Vector3?
-local function stepWatches(now, myPos)
-	for status, item in pairs(AutoBlock.watches) do
-		local record = item.record
-		local gone = not myPos
-			or not Settings.autoBlock
-			or not status.Parent
-			or not record.alive
-			or not record.root.Parent
-			or record.humanoid.Health <= 0
-			or now > item.expiresAt
-			or record.model:FindFirstChild("NoBlock") ~= nil
-
-		if gone then
-			AutoBlock.watches[status] = nil
-		elseif answerable(record) then
-			local distance = (record.root.Position - myPos).Magnitude
-			if inSwingReach(record.root, myPos, distance) then
-				AutoBlock.watches[status] = nil
-				blockSwing(record, item.at, now, status)
-			end
-		end
-	end
-end
-
----One swing animation we are watching, judged the same way every frame while it is young: block goes up the frame
----the enemy is in reach and aimed, and stays up until the animation has run out.
----@param threat table
----@param now number
----@param myPos Vector3
----@return boolean done
-local function stepThreat(threat, now, myPos)
-	local record, track = threat.record, threat.track
-	if not record.alive or not record.root.Parent or not Settings.autoBlock or record.humanoid.Health <= 0 then
-		return true
-	end
-
-	-- A track that went back to the start was played again: that is a new threat, found by its own event.
-	local position = track.TimePosition
-	if not track.IsPlaying or position + 0.03 < threat.lastPos then
-		return true
-	end
-
-	threat.lastPos = position
-
-	local distance = (record.root.Position - myPos).Magnitude
-	if threat.holding then
-		return now >= threat.holdEnd or distance > Settings.chaseRange + RELEASE_PAST
-	end
-
-	local length = track.Length > 0 and track.Length or threat.cap
-	if now - threat.began >= math.min(threat.cap, length) or record.model:FindFirstChild("NoBlock") then
-		return true
-	end
-
-	if not answerable(record) or not inSwingReach(record.root, myPos, distance) then
-		return false
-	end
-
-	local speed = track.Speed > 0 and track.Speed or 1
-	local remaining = math.max(length - position, 0) / speed
-	-- The animation says how long the swing has left, but the Hold setting is the least block ever stays up: a swing seen
-	-- late, or an animation that stops early, must not let go before the hit has been taken.
-	local floor = Settings.blockHold / 1000 + pingLead(now)
-	local hold = math.max(math.clamp(remaining + HOLD_MARGIN + pingLead(now), MIN_HOLD, threat.cap), floor)
-
-	threat.holding = true
-	threat.holdEnd = now + hold
-	Block.hold(threat, hold, now, floor)
-
-	if firstOfSwing(record, threat.began) then
-		noteAnswer(record, "BLOCK", threat.kind)
-		queueFollow(record, now + hold)
 	end
 
 	return false
 end
 
----Start watching a swing animation, and judge it on the spot.
+---Block for a set time, facing the enemy.
 ---@param record table
----@param track AnimationTrack
----@param kind string
----@param cap number
----@param began number
+---@param seconds number
 ---@param now number
----@param myPos Vector3
-local function addThreat(record, track, kind, cap, began, now, myPos)
-	local threat = { record = record, track = track, kind = kind, cap = cap, began = began, lastPos = track.TimePosition, holding = false, holdEnd = 0 }
-	if stepThreat(threat, now, myPos) then
-		Block.cut(threat, now)
-		return
-	end
-
-	table.insert(AutoBlock.threats, threat)
+local function pulse(record, seconds, now)
+	record.pulseOwner = record.pulseOwner or {}
+	Block.hold(record.pulseOwner, seconds, now, seconds)
+	Face.start(record.root, seconds, now)
 end
 
----A dash animation began and a dash is predicted: block it while it is coming our way.
+---An M1 swing: block it for the hold time, then answer it with an M1 when that is switched on and the enemy is in
+---reach, or whenever the swing came with a predicted dash.
 ---@param record table
----@param myPos Vector3
+---@param distance number
+---@param moving boolean
+---@param dash boolean
 ---@param now number
-local function startDashBlock(record, myPos, now)
-	if record.dashAt and now - record.dashAt < DASH_COOLDOWN then
-		return
-	end
+local function answerM1(record, distance, moving, dash, now)
+	local hold = Settings.blockHold / 1000
+	pulse(record, hold, now)
+	noteAnswer(record, "BLOCK", dash and "dash" or "m1")
 
-	local distance = (record.root.Position - myPos).Magnitude
-	if distance > FAR_DASH_RANGE or not answerable(record) then
-		return
-	end
-
-	if isAimedAt(record.root, myPos, distance) or movingToward(record.root, myPos) then
-		record.dashAt = now
-		record.dashOwner = record.dashOwner or {}
-		Block.hold(record.dashOwner, DASH_HOLD + pingLead(now), now)
-		noteAnswer(record, "BLOCK", "dash")
+	if (Settings.autoM1 and (distance <= Settings.blockRange or moving)) or dash then
+		AutoBlock.afters[record] = { at = now + hold, expiresAt = now + hold + FOLLOW_WINDOW }
 	end
 end
 
----Let go of everything held for one enemy: its swing, its predicted dash, and an M1 waiting to follow.
+---Send the M1s that follow a block, once their block has been let go of.
+---@param now number
+local function stepAfters(now)
+	for record, item in pairs(AutoBlock.afters) do
+		if not record.alive or now >= item.expiresAt or not Settings.autoBlock then
+			AutoBlock.afters[record] = nil
+		elseif now >= item.at then
+			if not canM1(record) then
+				AutoBlock.afters[record] = nil
+			else
+				Face.start(record.root, 0.15, now)
+				if sendM1(M1_HOLD) then
+					noteAnswer(record, "AFTER", "m1")
+					AutoBlock.afters[record] = nil
+				end
+			end
+		end
+	end
+end
+
+---A barrage: block is held through it.
+---@param record table
+---@param now number
+local function startBarrage(record, now)
+	if AutoBlock.barrages[record] then
+		return
+	end
+
+	local entry = { startedAt = now, owner = {} }
+	AutoBlock.barrages[record] = entry
+	Block.hold(entry.owner, CONSEC_RENEW, now)
+	Face.start(record.root, CONSEC_RENEW, now)
+	noteAnswer(record, "BLOCK", "barrage")
+end
+
+---Let go of a barrage, and answer it with an M1 when asked.
+---@param record table
+---@param entry table
+---@param now number
+---@param answer boolean
+local function endBarrage(record, entry, now, answer)
+	Block.cut(entry.owner, now, true)
+	AutoBlock.barrages[record] = nil
+
+	if answer and record.alive and canM1(record) then
+		Face.start(record.root, 0.15, now)
+		if sendM1(M1_HOLD) then
+			noteAnswer(record, "AFTER", "barrage")
+		end
+	end
+end
+
+---Keep block up through each barrage. It ends when the enemy's move cannot be blocked, when they are far, or once
+---their slow is gone.
+---@param now number
+---@param myPos Vector3?
+local function stepBarrages(now, myPos)
+	for record, entry in pairs(AutoBlock.barrages) do
+		local distance = myPos and record.alive and (record.root.Position - myPos).Magnitude or math.huge
+		local over = not Settings.autoBlock
+			or not Settings.barrageBlock
+			or not record.alive
+			or record.model:FindFirstChild("NoBlock") ~= nil
+			or distance >= BARRAGE_RANGE + BARRAGE_LEAVE
+			or now - entry.startedAt > BARRAGE_CAP
+
+		if over then
+			endBarrage(record, entry, now, Settings.autoBlock and Settings.autoM1 and distance <= Settings.blockRange)
+		elseif now - entry.startedAt >= BARRAGE_GRACE and not record.model:FindFirstChild("Slowed") then
+			endBarrage(record, entry, now, false)
+		else
+			Block.keep(entry.owner, CONSEC_RENEW, now)
+			Face.start(record.root, CONSEC_RENEW, now)
+		end
+	end
+end
+
+---Everything Auto Block does in one frame.
+---@param now number
+---@param myPos Vector3?
+function AutoBlock.step(now, myPos)
+	if next(AutoBlock.afters) ~= nil then
+		stepAfters(now)
+	end
+
+	if next(AutoBlock.barrages) ~= nil then
+		stepBarrages(now, myPos)
+	end
+
+	Face.step(now)
+end
+
+---Let go of everything Auto Block holds.
+function AutoBlock.reset()
+	local now = os.clock()
+	for _, entry in pairs(AutoBlock.barrages) do
+		Block.cut(entry.owner, now, true)
+	end
+
+	table.clear(AutoBlock.barrages)
+	table.clear(AutoBlock.afters)
+	Face.stop()
+end
+
+---Let go of what is held for one enemy, which has gone.
 ---@param record table
 ---@param now number
 function AutoBlock.release(record, now)
-	Block.cut(record, now, true)
-	if record.dashOwner then
-		Block.cut(record.dashOwner, now, true)
+	if record.pulseOwner then
+		Block.cut(record.pulseOwner, now, true)
 	end
 
-	AutoBlock.follows[record] = nil
-
-	for index = #AutoBlock.threats, 1, -1 do
-		local threat = AutoBlock.threats[index]
-		if threat.record == record then
-			Block.cut(threat, now, true)
-			table.remove(AutoBlock.threats, index)
-		end
-	end
-
-	for status, item in pairs(AutoBlock.watches) do
-		if item.record == record then
-			AutoBlock.watches[status] = nil
-		end
-	end
-
-	for status, item in pairs(AutoBlock.swings) do
-		if item.record == record then
-			AutoBlock.swings[status] = nil
-		end
+	AutoBlock.afters[record] = nil
+	local entry = AutoBlock.barrages[record]
+	if entry then
+		Block.cut(entry.owner, now, true)
+		AutoBlock.barrages[record] = nil
 	end
 end
 
----Something was added to an enemy's character. Most things are nothing; the few the game uses to say what a fighter
----is doing are answered on the spot: an M1 is blocked, an interruptible move is interrupted, a barrage is blocked
----while it lasts, and a dash is blocked when it is coming our way.
+---A marker appeared in an enemy's character: answer it.
 ---@param record table
 ---@param instance Instance
 local function onStatus(record, instance)
-	local kind = STATUS_KIND[instance.Name]
-	if not kind or not Settings.autoBlock or not record.ready or not record.alive then
+	if not Settings.autoBlock or not record.ready or not record.alive then
+		return
+	end
+
+	-- Nothing is answered while Roblox is not the window in front.
+	if isrbxactive and not isrbxactive() then
 		return
 	end
 
@@ -1438,43 +1317,35 @@ local function onStatus(record, instance)
 	local now = os.clock()
 	local root = record.root
 	local distance = (root.Position - myPos).Magnitude
+	local kind = STATUS_KIND[instance.Name]
+	local dashRange = Settings.dashPredict and distance <= FAR_DASH_RANGE
 
-	-- The enemy's move cannot be blocked: block would only keep us from answering it.
-	if kind == "NOBLOCK" then
-		AutoBlock.release(record, now)
+	if kind ~= "M1" and kind ~= "INTERRUPT" and kind ~= "BARRAGE" and not dashRange then
 		return
 	end
 
-	if kind == "M1" then
-		if record.model:FindFirstChild("NoBlock") then
-			return
-		end
+	local near = distance <= Settings.blockRange
+	local moving = distance <= Settings.chaseRange and movingToward(root, myPos)
+	local dash = dashRange and (kind == "DASH" or playingSideDash(record))
 
-		if inSwingReach(root, myPos, distance) then
-			blockSwing(record, now, now, instance)
-		else
-			-- Out of reach for now: while the swing is still active, coming into reach blocks it.
-			AutoBlock.watches[instance] = { record = record, at = now, expiresAt = now + WATCH_WINDOW }
+	if kind == "M1" then
+		if near or moving or dash then
+			answerM1(record, distance, moving, dash, now)
 		end
 	elseif kind == "INTERRUPT" then
-		if Settings.interruptM1 and distance <= Settings.chaseRange and isAimedAt(root, myPos, distance) and canM1(record) then
+		if Settings.interruptM1 and distance <= Settings.chaseRange and canM1(record) then
+			Face.start(root, 0.15, now)
 			if sendM1(M1_HOLD) then
 				noteAnswer(record, "INTERRUPT", instance.Name)
 			end
 		end
 	elseif kind == "BARRAGE" then
-		if Settings.barrageBlock and distance <= BARRAGE_RANGE and isAimedAt(root, myPos, distance) then
-			startBarrage(record, instance, now)
+		if Settings.barrageBlock and distance <= BARRAGE_RANGE then
+			startBarrage(record, now)
 		end
-	elseif kind == "DASH" then
-		if Settings.dashPredict and distance <= FAR_DASH_RANGE and not (record.dashAt and now - record.dashAt < DASH_COOLDOWN) then
-			if isAimedAt(root, myPos, distance) or movingToward(root, myPos) then
-				record.dashAt = now
-				record.dashOwner = record.dashOwner or {}
-				Block.hold(record.dashOwner, DASH_HOLD + pingLead(now), now)
-				noteAnswer(record, "BLOCK", "dash")
-			end
-		end
+	elseif dash then
+		pulse(record, DASH_HOLD, now)
+		noteAnswer(record, "BLOCK", "dash")
 	end
 end
 
@@ -1502,23 +1373,9 @@ local function onTrack(record, track, polled, now)
 	local isShove = Settings.shoveM1 and SHOVE_IDS[id] == true
 	local isConsec = Settings.consecBlock and CONSEC_IDS[id] == true
 
-	-- Auto Block's own reading of the animation: a swing it holds block for, and a dash it blocks when one is predicted.
-	local swingKind, swingCap
-	if Settings.autoBlock then
-		if SWING_IDS[id] and not IGNORE_IDS[id] then
-			swingKind, swingCap = "SWING", SWING_HOLD
-		elseif SHORT_IDS[id] and not IGNORE_IDS[id] then
-			swingKind, swingCap = "SHORT", SHORT_HOLD
-		elseif LONG_IDS[id] and not IGNORE_IDS[id] then
-			swingKind, swingCap = "HEAVY", LONG_HOLD
-		end
-	end
-
-	local isDash = Settings.autoBlock and Settings.dashPredict and (DASH_ANIMS[id] == true or SIDE_IDS[id] == true)
-
-	if not isSide and not isShove and not isConsec and not swingKind and not isDash then
+	if not isSide and not isShove and not isConsec then
 		-- A track none of the features ever reads is never looked at again.
-		if not SIDE_IDS[id] and not SHOVE_IDS[id] and not CONSEC_IDS[id] and not AUTO_IDS[id] then
+		if not SIDE_IDS[id] and not SHOVE_IDS[id] and not CONSEC_IDS[id] then
 			record.ignored[track] = true
 		end
 
@@ -1549,10 +1406,6 @@ local function onTrack(record, track, polled, now)
 		return
 	end
 
-	if isDash and now - began <= SIDE_START_WINDOW then
-		startDashBlock(record, myPos, now)
-	end
-
 	if isSide then
 		-- One that began earlier was missed, not answered late.
 		local age = now - began
@@ -1574,9 +1427,6 @@ local function onTrack(record, track, polled, now)
 		return
 	end
 
-	if swingKind then
-		addThreat(record, track, swingKind, swingCap, began, now, myPos)
-	end
 end
 
 -- Whitelist.
@@ -1877,31 +1727,7 @@ local function tick(now)
 		table.clear(Shove.list)
 	end
 
-	if next(AutoBlock.watches) ~= nil then
-		stepWatches(now, myPos)
-	end
-
-	local threats = AutoBlock.threats
-	for index = #threats, 1, -1 do
-		local threat = threats[index]
-		if not myPos or stepThreat(threat, now, myPos) then
-			table.remove(threats, index)
-			Block.cut(threat, now)
-		end
-	end
-
-	if next(AutoBlock.swings) ~= nil then
-		stepSwings(now, myPos)
-	end
-
-	if next(AutoBlock.barrages) ~= nil then
-		stepBarrages(now, myPos)
-	end
-
-	if next(AutoBlock.follows) ~= nil then
-		Block.update(now)
-		stepFollows(now)
-	end
+	AutoBlock.step(now, myPos)
 
 	Block.update(now)
 end
@@ -2572,11 +2398,12 @@ local function buildMenu()
 	end)
 	slider(autoGroup, "Block range", "Any M1 inside it is blocked", "blockRange", 5, 20, 1, studs)
 	slider(autoGroup, "Chase range", "M1s from enemies coming at you", "chaseRange", 9, 30, 1, studs)
-	slider(autoGroup, "Hold", "The least time block stays up for a swing", "blockHold", 100, 500, 10, milliseconds)
+	slider(autoGroup, "Hold", "How long block stays up for an M1", "blockHold", 100, 500, 10, milliseconds)
 	toggle(autoGroup, "Barrage block", "Hold block through a barrage", "barrageBlock")
 	toggle(autoGroup, "Dash predict", "Block dashes coming at you", "dashPredict")
 	toggle(autoGroup, "Interrupt M1", "M1 an enemy's interruptible move", "interruptM1")
 	toggle(autoGroup, "M1 after block", "Answer a block once the swing ends", "autoM1")
+	toggle(autoGroup, "Face attacker", "Turn toward the enemy while blocking", "faceAttacker")
 
 	local sideBody = section(combat, 2, "Side Dash M1")
 	toggle(sideBody, "Side Dash M1", "M1 the moment an enemy side dashes", "sideM1")
