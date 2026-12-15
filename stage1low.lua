@@ -313,6 +313,10 @@ local Settings = {
 	farDelay = 0,
 	forceEndlag = false,
 	loopDash = false,
+	loopPrecision = 100,
+	loopFlick = 0,
+	loopDelay = 70,
+	loopJump = true,
 	shoveM1 = false,
 	shoveDelay = 100,
 	consecBlock = false,
@@ -378,6 +382,9 @@ local function loadConfig()
 	Settings.farDelay = math.clamp(Settings.farDelay, 0, 300)
 	Settings.shoveDelay = math.clamp(Settings.shoveDelay, 50, 400)
 	Settings.consecChance = math.clamp(Settings.consecChance, 0, 100)
+	Settings.loopPrecision = math.clamp(Settings.loopPrecision, 1, 100)
+	Settings.loopFlick = math.clamp(Settings.loopFlick, 0, 360)
+	Settings.loopDelay = math.clamp(Settings.loopDelay, 0, 100)
 	Settings.blockRange = math.clamp(Settings.blockRange, 5, 20)
 	Settings.chaseRange = math.clamp(Settings.chaseRange, 9, 30)
 	Settings.chaseRange = math.max(Settings.chaseRange, Settings.blockRange)
@@ -2170,13 +2177,15 @@ local LOOP_RANGE = 20
 -- The dash comes this long after the uppercut, less your ping.
 local LOOP_LEAD = 0.42
 
+-- A short wait before the jump, and how long the enemy is tracked afterwards.
+local LOOP_JUMP_WAIT = 0.05
+local LOOP_TRACK = 0.4
+
+-- How hard the jump pushes you up.
+local LOOP_JUMP_SPEED = 50
+
 -- The dash key press is not repeated inside this time, unless the game has no dash cooldown.
 local LOOP_COOLDOWN = 5
-
--- How long the enemy is followed, and when the dash is cut short: after this long, or once you are this level.
-local LOOP_FOLLOW = 0.6
-local LOOP_CUT_AFTER = 0.6
-local LOOP_CUT_LEVEL = 2.8
 
 -- The press that dashes.
 local LOOP_DASH = { Dash = Enum.KeyCode.W, Key = Enum.KeyCode.Q, Goal = "KeyPress" }
@@ -2189,10 +2198,8 @@ local LoopDash = {
 	hook = nil,
 	added = nil,
 	beat = nil,
-	spin = nil,
 	busy = false,
 	active = false,
-	token = 0,
 	cooldownUntil = 0,
 	off = true,
 }
@@ -2244,10 +2251,12 @@ function LoopDash.dash()
 	end
 end
 
----Turn your root part, keeping its place: toward a point, or by an angle from where it faces now.
+---Turn your root part, keeping its place: toward a point, or by an angle from where it faces now. Precision is how much
+---of the turn is taken, from none to all of it.
 ---@param degrees number?
 ---@param position Vector3?
-function LoopDash.aim(degrees, position)
+---@param precision number?
+function LoopDash.aim(degrees, position, precision)
 	local root = LoopDash.root
 	local look = root.CFrame.LookVector
 	local current = math.atan2(-look.X, -look.Z)
@@ -2263,49 +2272,10 @@ function LoopDash.aim(degrees, position)
 		target = math.atan2(-direction.X, -direction.Z)
 	end
 
-	local yaw = current + math.atan2(math.sin(target - current), math.cos(target - current))
+	local yaw = current + math.atan2(math.sin(target - current), math.cos(target - current)) * (precision or 1)
 
 	LoopDash.humanoid.AutoRotate = false
 	root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
-end
-
----Turn smoothly by an angle over a time, one step a frame.
----@param degrees number
----@param seconds number
-function LoopDash.turn(degrees, seconds)
-	if LoopDash.spin then
-		LoopDash.spin:Disconnect()
-	end
-
-	local root = LoopDash.root
-	local humanoid = LoopDash.humanoid
-	local startAt = os.clock()
-	local look = (workspace.CurrentCamera or workspace:FindFirstChildOfClass("Camera")).CFrame.LookVector
-	local from = math.atan2(-look.X, -look.Z)
-	local to = from + math.rad(degrees)
-
-	LoopDash.spin = runService.RenderStepped:Connect(function()
-		local alpha = math.clamp((os.clock() - startAt) / seconds, 0, 1)
-		local yaw = from + (to - from) * (alpha * alpha * (3 - 2 * alpha))
-
-		humanoid.AutoRotate = false
-		root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
-
-		if alpha >= 1 and LoopDash.spin then
-			LoopDash.spin:Disconnect()
-			LoopDash.spin = nil
-		end
-	end)
-end
-
----Whether you are right under the target: level with it on the ground plane and lower.
----@param targetRoot BasePart
----@return boolean
-function LoopDash.under(targetRoot)
-	local mine = LoopDash.root.Position
-	local theirs = targetRoot.Position
-
-	return (Vector3.new(mine.X, 0, mine.Z) - Vector3.new(theirs.X, 0, theirs.Z)).Magnitude <= 0.5 and mine.Y < theirs.Y
 end
 
 ---The enemy keeps being followed while it is in the air, alive, and your uppercut still plays.
@@ -2321,110 +2291,64 @@ function LoopDash.holds(enemy, targetHumanoid)
 		and LoopDash.playing(LOOP_KEEP_IDS)
 end
 
----Ask the server to drop the dash's velocity once the dash has done its job.
----@param token number
----@param character Model
----@param targetRoot BasePart
-function LoopDash.release(token, character, targetRoot)
-	task.wait(0.15)
-
-	local startAt = os.clock()
-	repeat
-		task.wait()
-	until os.clock() - startAt > LOOP_CUT_AFTER
-		or LoopDash.token ~= token
-		or math.abs(targetRoot.Position.Y - LoopDash.root.Position.Y) <= LOOP_CUT_LEVEL
-
-	local communicate = character:FindFirstChild("Communicate")
-	local velocity = character:FindFirstChild("moveme", true)
-
-	if communicate and velocity then
-		pcall(function()
-			communicate:FireServer({ Goal = "delete bv", BV = velocity })
-		end)
-	end
-end
-
----Follow the enemy under it, then let go.
----@param enemy Model
----@param targetRoot BasePart
----@param targetHumanoid Humanoid
-function LoopDash.follow(enemy, targetRoot, targetHumanoid)
-	local locked = false
-	local stopped = false
-	local startAt = os.clock()
-
-	local connection = runService.Heartbeat:Connect(function()
-		if not LoopDash.holds(enemy, targetHumanoid) then
-			stopped = true
-			return
-		end
-
-		local root = LoopDash.root
-
-		if not (locked or LoopDash.under(targetRoot)) then
-			LoopDash.aim(nil, targetRoot.Position)
-			return
-		end
-
-		locked = true
-		local place = Vector3.new(targetRoot.Position.X, root.Position.Y, targetRoot.Position.Z)
-		LoopDash.character:PivotTo(CFrame.new(place) * root.CFrame.Rotation)
-	end)
-
-	repeat
-		task.wait()
-	until stopped or os.clock() - startAt >= LOOP_FOLLOW or LoopDash.token == 0
-
-	connection:Disconnect()
-end
-
----Run the whole dash against one enemy.
+---Jump, flick, dash, then keep turning toward the enemy.
 ---@param enemy Model
 ---@param targetRoot BasePart
 ---@param targetHumanoid Humanoid
 function LoopDash.run(enemy, targetRoot, targetHumanoid)
-	local character = LoopDash.character
 	local humanoid = LoopDash.humanoid
 
 	LoopDash.busy = true
-	LoopDash.active = true
-	LoopDash.token = LoopDash.token + 1
-	local token = LoopDash.token
 
-	-- The game turns the character back on its own; hold rotation off until the dash is over.
-	local lock = humanoid:GetPropertyChangedSignal("AutoRotate"):Connect(function()
-		task.defer(function()
-			humanoid.AutoRotate = false
-		end)
-	end)
-
+	local lock = nil
 	local ok, err = pcall(function()
+		task.wait(LOOP_JUMP_WAIT)
+
+		local root = LoopDash.root
+		if Settings.loopJump then
+			root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, LOOP_JUMP_SPEED, root.AssemblyLinearVelocity.Z)
+		end
+
+		-- The game turns the character back on its own; hold rotation off until the dash is over.
+		LoopDash.active = true
+		lock = humanoid:GetPropertyChangedSignal("AutoRotate"):Connect(function()
+			task.defer(function()
+				humanoid.AutoRotate = false
+			end)
+		end)
+
+		LoopDash.aim(Settings.loopFlick)
+
 		LoopDash.dash()
-		task.wait(LoopDash.ping() + 0.05)
+		task.wait(LoopDash.ping() + 0.05 + Settings.loopDelay / 1000)
 
-		LoopDash.aim(90)
-		LoopDash.turn(270, 0.2)
+		local startAt = os.clock()
+		local connection = runService.Heartbeat:Connect(function()
+			if not LoopDash.holds(enemy, targetHumanoid) then
+				startAt = -math.huge
+				return
+			end
 
-		task.spawn(LoopDash.release, token, character, targetRoot)
-		task.wait(0.2)
+			LoopDash.aim(nil, targetRoot.Position, Settings.loopPrecision / 100)
+		end)
 
-		LoopDash.follow(enemy, targetRoot, targetHumanoid)
+		repeat
+			task.wait()
+		until os.clock() - startAt >= LOOP_TRACK or LoopDash.off
+
+		connection:Disconnect()
 	end)
 
-	lock:Disconnect()
-
-	if LoopDash.spin then
-		LoopDash.spin:Disconnect()
-		LoopDash.spin = nil
-	end
-
-	if humanoid.Parent then
-		humanoid.AutoRotate = true
+	if lock then
+		lock:Disconnect()
 	end
 
 	LoopDash.active = false
 	LoopDash.busy = false
+
+	if humanoid.Parent then
+		humanoid.AutoRotate = true
+	end
 
 	if not ok then
 		warn("Loop Dash failed: " .. tostring(err))
@@ -2489,7 +2413,7 @@ function LoopDash.onTrack(track)
 	end
 
 	local distance = (LoopDash.root.Position - targetRoot.Position).Magnitude
-	task.wait(LOOP_LEAD - LoopDash.ping())
+	task.wait(math.max(0, LOOP_LEAD - LoopDash.ping()))
 
 	if distance > LOOP_RANGE
 		or not Settings.loopDash
@@ -2514,7 +2438,6 @@ function LoopDash.setup(character)
 	end
 
 	LoopDash.character = nil
-	LoopDash.token = 0
 
 	local humanoid = character:WaitForChild("Humanoid", 10)
 	local root = character:WaitForChild("HumanoidRootPart", 10)
@@ -2555,9 +2478,8 @@ end
 ---Stop listening and let go of rotation.
 function LoopDash.reset()
 	LoopDash.off = true
-	LoopDash.token = 0
 
-	for _, key in ipairs({ "hook", "added", "beat", "spin" }) do
+	for _, key in ipairs({ "hook", "added", "beat" }) do
 		if LoopDash[key] then
 			LoopDash[key]:Disconnect()
 			LoopDash[key] = nil
@@ -3262,6 +3184,10 @@ local function buildMenu()
 		return value == 0 and "Instant" or value .. " ms"
 	end
 
+	local function degrees(value)
+		return value .. "°"
+	end
+
 	local function percent(value)
 		return value .. "%"
 	end
@@ -3320,7 +3246,14 @@ local function buildMenu()
 	local macros = addPage("Macros")
 
 	local loopBody = section(macros, 1, "Loop Dash")
-	toggle(loopBody, "Loop Dash", "After your uppercut, dash and follow the launched enemy", "loopDash")
+	toggle(loopBody, "Loop Dash", "After your uppercut, jump, dash and turn to the launched enemy", "loopDash")
+	local loopGroup = group(loopBody, function()
+		return Settings.loopDash
+	end)
+	slider(loopGroup, "Precision", "How much of each turn toward the enemy is taken", "loopPrecision", 1, 100, 1, percent)
+	slider(loopGroup, "First flick angle", "Turn before the dash", "loopFlick", 0, 360, 1, degrees)
+	slider(loopGroup, "Second flick delay", "Extra wait before the turn tracking", "loopDelay", 0, 100, 10, milliseconds)
+	toggle(loopGroup, "Jump", "Jump just before the dash", "loopJump")
 
 	-- Whitelist: players the features ignore.
 	local whitelist = addPage("Whitelist")
