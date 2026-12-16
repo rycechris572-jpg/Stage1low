@@ -316,6 +316,17 @@ local Settings = {
 	loopUppercut = true,
 	loopLethal = false,
 	loopLethalDelay = 50,
+	frontDashBlock = false,
+	frontDashRange = 12,
+	frontDashHold = 3000,
+	frontDashM1 = false,
+	m1Reach = false,
+	flickDistance = 8,
+	uppercutTech = 1,
+	lethalTech = 1,
+	lockOnPrecision = 100,
+	supaHeartbeat = false,
+	supaDelay = 30,
 	loopPrecision = 100,
 	loopFlick = 0,
 	loopDelay = 70,
@@ -386,6 +397,13 @@ local function loadConfig()
 	Settings.shoveDelay = math.clamp(Settings.shoveDelay, 50, 400)
 	Settings.consecChance = math.clamp(Settings.consecChance, 0, 100)
 	Settings.loopLethalDelay = math.clamp(Settings.loopLethalDelay, 0, 200)
+	Settings.frontDashRange = math.clamp(Settings.frontDashRange, 3, 30)
+	Settings.frontDashHold = math.clamp(Settings.frontDashHold, 500, 3000)
+	Settings.flickDistance = math.clamp(Settings.flickDistance, 0, 30)
+	Settings.uppercutTech = math.clamp(math.floor(Settings.uppercutTech), 1, 5)
+	Settings.lethalTech = math.clamp(math.floor(Settings.lethalTech), 1, 2)
+	Settings.lockOnPrecision = math.clamp(Settings.lockOnPrecision, 1, 100)
+	Settings.supaDelay = math.clamp(Settings.supaDelay, 1, 30)
 	Settings.loopPrecision = math.clamp(Settings.loopPrecision, 1, 100)
 	Settings.loopFlick = math.clamp(Settings.loopFlick, 0, 360)
 	Settings.loopDelay = math.clamp(Settings.loopDelay, 0, 100)
@@ -683,17 +701,14 @@ end
 ---@param zone string
 ---@param seenAt number When the dash was seen.
 ---@param age number? How far into its animation the dash was then, nil when it was seen by its movement.
----@param source string? "marker" when the dash was seen by the marker the game puts on the enemy.
 ---@return boolean
-local function answerSide(record, zone, seenAt, age, source)
+local function answerSide(record, zone, seenAt, age)
 	if not sendM1(M1_HOLD) then
 		return false
 	end
 
 	local waited = math.floor((os.clock() - seenAt) * 1000 + 0.5)
-	if source == "marker" then
-		Stats.sideLag = string.format("seen by marker, sent +%d ms", waited)
-	elseif age then
+	if age then
 		Stats.sideLag = string.format("seen +%d ms in, sent +%d ms", math.floor(age * 1000 + 0.5), waited)
 	else
 		Stats.sideLag = string.format("seen by movement, sent +%d ms", waited)
@@ -729,22 +744,12 @@ local function movingAway(record, myPos)
 	return flat:Dot(offset.Unit) < -SIDE_AWAY_SPEED
 end
 
----Whether Side Dash M1 has taken this enemy's dash: it was seen and is being, or was, answered with its one M1. Auto
----Block's dash prediction leaves such a dash alone, and queues no M1 after it.
----@param record table
----@param now number
----@return boolean
-local function sideHandled(record, now)
-	return Settings.sideM1 and record.sideAt ~= nil and now - record.sideAt < SIDE_LOCKOUT
-end
-
 ---A side dash has just begun: answer it on this very frame, or when its delay is up.
 ---@param record table
 ---@param myPos Vector3
 ---@param now number
 ---@param age number? How far into its animation the dash was when seen.
----@param source string? "marker" when the dash was seen by its marker.
-local function startSide(record, myPos, now, age, source)
+local function startSide(record, myPos, now, age)
 	if record.sideAt and now - record.sideAt < SIDE_LOCKOUT then
 		return
 	end
@@ -766,15 +771,15 @@ local function startSide(record, myPos, now, age, source)
 
 	record.sideAt = now
 	if delay <= 0 then
-		if not answerSide(record, zone, now, age, source) and M1.nextAt > now then
+		if not answerSide(record, zone, now, age) and M1.nextAt > now then
 			-- The gap after an earlier M1 turned it down: try again every frame while the dash is young.
-			table.insert(pending, { record = record, zone = zone, dueAt = now, seenAt = now, age = age, source = source, expiresAt = now + SIDE_RETRY_WINDOW })
+			table.insert(pending, { record = record, zone = zone, dueAt = now, seenAt = now, age = age, expiresAt = now + SIDE_RETRY_WINDOW })
 		end
 
 		return
 	end
 
-	table.insert(pending, { record = record, zone = zone, dueAt = now + delay, seenAt = now, age = age, source = source, expiresAt = now + SIDE_ANSWER_WINDOW })
+	table.insert(pending, { record = record, zone = zone, dueAt = now + delay, seenAt = now, age = age, expiresAt = now + SIDE_ANSWER_WINDOW })
 end
 
 ---Send the answers whose delay is up, and drop the ones that took too long or no longer make sense.
@@ -793,7 +798,7 @@ local function processPending(now)
 				and Settings.sideM1
 				and pickZone((item.record.root.Position - myPos).Magnitude)
 
-			if not valid or answerSide(item.record, item.zone, item.seenAt, item.age, item.source) or M1.nextAt <= now then
+			if not valid or answerSide(item.record, item.zone, item.seenAt, item.age) or M1.nextAt <= now then
 				table.remove(pending, index)
 			end
 		end
@@ -1222,21 +1227,21 @@ local function watchHealth(now)
 	Self.health = health
 end
 
-local pingAt, pingValue = -1, 0
+Stage1Low.ping = { at = -1, value = 0 }
 
 ---Half the round trip, so a hold lasts until the server has seen the swing end.
 ---@param now number
 ---@return number
 local function pingLead(now)
-	if now - pingAt >= 0.5 then
-		pingAt = now
+	if now - Stage1Low.ping.at >= 0.5 then
+		Stage1Low.ping.at = now
 		local ok, value = pcall(function()
 			return statsService.Network.ServerStatsItem["Data Ping"]:GetValue()
 		end)
-		pingValue = ok and type(value) == "number" and math.clamp(value / 2000, 0, PING_LEAD_MAX) or 0
+		Stage1Low.ping.value = ok and type(value) == "number" and math.clamp(value / 2000, 0, PING_LEAD_MAX) or 0
 	end
 
-	return pingValue
+	return Stage1Low.ping.value
 end
 
 ---Whether a model has a child whose name is in the set.
@@ -1287,7 +1292,7 @@ end
 ---@return boolean
 local function answerable(record)
 	local character = localPlayer.Character
-	if not character or selfDown() or hasChild(character, IGNORE_LOCAL) then
+	if Block.techBusy or not character or selfDown() or hasChild(character, IGNORE_LOCAL) then
 		return false
 	end
 
@@ -1389,6 +1394,93 @@ function Face.step(now)
 	end
 end
 
+-- Front Dash Block.
+
+-- The animation of a front dash, and how it is blocked: block goes up once the dash is inside the range and aimed at us,
+-- stays up until the dash ends (or the hold set runs out), and is let go of when the dash leaves.
+-- The M1 that ends a front dash block goes out LEAD before the dash ends, plus your ping, since sending it only when
+-- the dash is over would arrive late. At INF on the hold slider there is no limit and block lasts until the dash ends.
+Stage1Low.Front = { list = {}, ID = 10479335397, RENEW = 0.2, LEAVE = 6, COOLDOWN = 0.3, LEAD = 0.05, INF = 3000 }
+
+---One front dash of an enemy. Block comes up the frame the dash is inside the range and aimed at us, and is kept up
+---until the dash animation ends or the hold set is used up. With M1 on end, one M1 goes out just before the dash ends,
+---which lets go of block in the same call.
+---@param entry table
+---@param now number
+---@param myPos Vector3
+---@return boolean done
+function Stage1Low.Front.step(entry, now, myPos)
+	local record, track = entry.record, entry.track
+	if not record.alive or not record.root.Parent or not Settings.frontDashBlock or record.humanoid.Health <= 0 then
+		return true
+	end
+
+	-- The animation stopped or began again: the dash is over.
+	local position = track.TimePosition
+	if not track.IsPlaying or position + 0.03 < entry.lastPos then
+		return true
+	end
+
+	entry.lastPos = position
+
+	local distance = (record.root.Position - myPos).Magnitude
+	if not entry.holding then
+		if distance > Settings.frontDashRange or not isAimedAt(record.root, myPos, distance) or not answerable(record) then
+			return false
+		end
+
+		entry.holding = true
+		entry.heldAt = now
+		Block.hold(entry, Stage1Low.Front.RENEW, now, 0.1)
+		Face.start(record.root, Stage1Low.Front.RENEW, now)
+		noteAnswer(record, "BLOCK", "front dash")
+		return false
+	end
+
+	if distance > Settings.frontDashRange + Stage1Low.Front.LEAVE then
+		return true
+	end
+
+	local limit = Settings.frontDashHold
+	if limit < Stage1Low.Front.INF and now - entry.heldAt >= limit / 1000 then
+		return true
+	end
+
+	if Settings.frontDashM1 then
+		local speed = track.Speed > 0 and track.Speed or 1
+		local remaining = math.max(track.Length - position, 0) / speed
+		if remaining <= Stage1Low.Front.LEAD + pingLead(now) and canM1(record) and sendM1(M1_HOLD) then
+			noteAnswer(record, "AFTER", "front dash")
+			return true
+		end
+	end
+
+	Block.keep(entry, Stage1Low.Front.RENEW, now)
+	Face.start(record.root, Stage1Low.Front.RENEW, now)
+	return false
+end
+
+---A front dash has begun: judge it on the spot, and keep watching it until it qualifies or ends.
+---@param record table
+---@param track AnimationTrack
+---@param myPos Vector3
+---@param now number
+function Stage1Low.Front.start(record, track, myPos, now)
+	if record.frontAt and now - record.frontAt < Stage1Low.Front.COOLDOWN then
+		return
+	end
+
+	record.frontAt = now
+
+	local entry = { record = record, track = track, lastPos = track.TimePosition, holding = false, heldAt = 0 }
+	if Stage1Low.Front.step(entry, now, myPos) then
+		Block.cut(entry, now)
+		return
+	end
+
+	table.insert(Stage1Low.Front.list, entry)
+end
+
 ---Whether an enemy is playing one of the two side dash animations.
 ---@param record table
 ---@return boolean
@@ -1403,66 +1495,29 @@ local function playingSideDash(record)
 	return false
 end
 
----Whether a dash marker is moving the enemy across the way it faces. Only a marker that carries its own velocity can say.
----@param record table
----@param instance Instance
----@return boolean
-local function markerSideways(record, instance)
-	local ok, velocity = pcall(function()
-		if instance:IsA("BodyVelocity") then
-			return instance.Velocity
-		end
+-- The release of a block moves by up to this much either way, so it does not end on exactly the same frame every time.
+local HOLD_JITTER = 0.01
 
-		if instance:IsA("LinearVelocity") then
-			return instance.VectorVelocity
-		end
-
-		return nil
-	end)
-
-	if not ok or typeof(velocity) ~= "Vector3" then
-		return false
-	end
-
-	local flat = velocity * FLAT
-	local look = record.root.CFrame.LookVector * FLAT
-	if flat.Magnitude < 1 or look.Magnitude < 0.1 then
-		return false
-	end
-
-	return math.abs(look.Unit:Dot(flat.Unit)) < SIDE_SIDEWAYS
-end
-
----A dash marker appeared on an enemy: the same signal the dash prediction reads, answered by Side Dash M1 with one M1
----and nothing else. Only a side dash counts: the marker named for it, a side dash animation already playing, or a
----marker whose own velocity points across the enemy. Any other dash is left to the animation and the speed, which tell
----a side dash from a front or back one.
----@param record table
----@param instance Instance
----@param myPos Vector3
+---How long a block pulse lasts: the time asked for, plus half the round trip so it covers the swing on the server's
+---side, plus a few milliseconds of jitter. The ping is read again every half second.
+---@param seconds number
 ---@param now number
-local function sideMarker(record, instance, myPos, now)
-	if instance.Name == "SideDash" or playingSideDash(record) or markerSideways(record, instance) then
-		startSide(record, myPos, now, nil, "marker")
-	end
+---@return number
+local function pulseLength(seconds, now)
+	return seconds + pingLead(now) + (math.random() - 0.5) * 2 * HOLD_JITTER
 end
 
----Block for a set time, facing the enemy. A pulse for a predicted dash is told apart from one for a swing, so Side Dash
----M1 can take back the first without touching the second.
+---Block for a set time, facing the enemy.
 ---@param record table
 ---@param seconds number
 ---@param now number
----@param dash boolean?
-local function pulse(record, seconds, now, dash)
-	if dash then
-		record.dashPulseUntil = now + seconds
-	else
-		record.swingPulseUntil = now + seconds
-	end
-
+---@return number length The time block is held for.
+local function pulse(record, seconds, now)
+	local length = pulseLength(seconds, now)
 	record.pulseOwner = record.pulseOwner or {}
-	Block.hold(record.pulseOwner, seconds, now, seconds)
-	Face.start(record.root, seconds, now)
+	Block.hold(record.pulseOwner, length, now, length)
+	Face.start(record.root, length, now)
+	return length
 end
 
 ---An M1 swing: block it for the hold time, then answer it with an M1 when that is switched on and the enemy is in
@@ -1473,14 +1528,12 @@ end
 ---@param dash boolean
 ---@param now number
 local function answerM1(record, distance, moving, dash, now)
-	local hold = Settings.blockHold / 1000
-	pulse(record, hold, now)
+	local hold = pulse(record, Settings.blockHold / 1000, now)
 	noteAnswer(record, "BLOCK", dash and "dash" or "m1")
 
-	-- A predicted dash is followed by an M1 as well, unless Side Dash M1 has taken that dash: it sent its own M1, and a
-	-- second one would only be a click after a miss.
+	-- A predicted dash is followed by an M1 as well.
 	local wanted = Settings.autoM1 and (distance <= Settings.blockRange or moving)
-	local afterDash = dash and not sideHandled(record, now)
+	local afterDash = dash
 	if wanted or afterDash then
 		AutoBlock.afters[record] = { at = now + hold, expiresAt = now + hold + FOLLOW_WINDOW, dash = afterDash and not wanted }
 	end
@@ -1491,9 +1544,6 @@ end
 local function stepAfters(now)
 	for record, item in pairs(AutoBlock.afters) do
 		if not record.alive or now >= item.expiresAt or not Settings.autoBlock then
-			AutoBlock.afters[record] = nil
-		elseif item.dash and sideHandled(record, now) then
-			-- Side Dash M1 took this dash after the block was queued: its M1 is the only one.
 			AutoBlock.afters[record] = nil
 		elseif now >= item.at then
 			if not canM1(record) then
@@ -1609,36 +1659,12 @@ function AutoBlock.release(record, now)
 	end
 end
 
----Side Dash M1 has taken an enemy's dash: the M1 that Auto Block's dash prediction had queued is dropped, and the block it
----had put up for the dash is let go of, unless that block is also for a swing.
----@param record table
----@param now number
-function AutoBlock.yieldDash(record, now)
-	local item = AutoBlock.afters[record]
-	if item and item.dash then
-		AutoBlock.afters[record] = nil
-	end
-
-	if record.pulseOwner and (record.dashPulseUntil or 0) > now and (record.swingPulseUntil or 0) <= now then
-		record.dashPulseUntil = nil
-		Block.cut(record.pulseOwner, now, true)
-	end
-end
-
 ---A marker appeared in an enemy's character: answer it.
 ---@param record table
 ---@param instance Instance
 local function onStatus(record, instance)
 	if not record.ready or not record.alive then
 		return
-	end
-
-	-- Side Dash M1 reads the dash markers too, with or without Auto Block.
-	if Settings.sideM1 and STATUS_KIND[instance.Name] == "DASH" then
-		local sidePos = getSelf()
-		if sidePos then
-			sideMarker(record, instance, sidePos, os.clock())
-		end
 	end
 
 	if not Settings.autoBlock then
@@ -1690,8 +1716,8 @@ local function onStatus(record, instance)
 			pulse(record, Settings.blockHold / 1000, now)
 			noteAnswer(record, "BLOCK", "ability")
 		end
-	elseif dash and not sideHandled(record, now) then
-		pulse(record, DASH_HOLD, now, true)
+	elseif dash then
+		pulse(record, DASH_HOLD, now)
 		noteAnswer(record, "BLOCK", "dash")
 	end
 end
@@ -1719,10 +1745,11 @@ local function onTrack(record, track, polled, now)
 	local isSide = Settings.sideM1 and SIDE_IDS[id] == true
 	local isShove = Settings.shoveM1 and SHOVE_IDS[id] == true
 	local isConsec = Settings.consecBlock and CONSEC_IDS[id] == true
+	local isFront = Settings.frontDashBlock and id == Stage1Low.Front.ID
 
-	if not isSide and not isShove and not isConsec then
+	if not isSide and not isShove and not isConsec and not isFront then
 		-- A track none of the features ever reads is never looked at again.
-		if not SIDE_IDS[id] and not SHOVE_IDS[id] and not CONSEC_IDS[id] then
+		if not SIDE_IDS[id] and not SHOVE_IDS[id] and not CONSEC_IDS[id] and id ~= Stage1Low.Front.ID then
 			record.ignored[track] = true
 		end
 
@@ -1760,11 +1787,11 @@ local function onTrack(record, track, polled, now)
 			startSide(record, myPos, now, age)
 		end
 
-		-- The dash is Side Dash M1's: the block and the M1 that Auto Block's dash prediction may have queued for it go.
-		if sideHandled(record, now) then
-			AutoBlock.yieldDash(record, now)
-		end
+		return
+	end
 
+	if isFront then
+		Stage1Low.Front.start(record, track, myPos, now)
 		return
 	end
 
@@ -2216,6 +2243,17 @@ local LoopDash = {
 	off = true,
 }
 
+-- The techs each trigger can run, in the order the menu cycles them.
+LoopDash.UPPERCUT_TECHS = { "Loop Dash v2", "Kiba", "Lock On Dash", "Supa", "Supa v2" }
+LoopDash.LETHAL_TECHS = { "Loop Dash v2", "Kiba" }
+
+---Mark a tech as running or not. While one runs it owns your block and movement, so Auto Block stays quiet.
+---@param busy boolean
+function LoopDash.setBusy(busy)
+	LoopDash.busy = busy
+	Block.techBusy = busy
+end
+
 ---Your ping in seconds.
 ---@return number
 function LoopDash.ping()
@@ -2311,7 +2349,7 @@ end
 function LoopDash.run(enemy, targetRoot, targetHumanoid, preDelay)
 	local humanoid = LoopDash.humanoid
 
-	LoopDash.busy = true
+	LoopDash.setBusy(true)
 
 	local lock = nil
 	local ok, err = pcall(function()
@@ -2357,7 +2395,7 @@ function LoopDash.run(enemy, targetRoot, targetHumanoid, preDelay)
 	end
 
 	LoopDash.active = false
-	LoopDash.busy = false
+	LoopDash.setBusy(false)
 
 	if humanoid.Parent then
 		humanoid.AutoRotate = true
@@ -2365,6 +2403,260 @@ function LoopDash.run(enemy, targetRoot, targetHumanoid, preDelay)
 
 	if not ok then
 		warn("Loop Dash failed: " .. tostring(err))
+	end
+end
+
+---Run a tech's body with the game's auto-rotate held off, and put everything back afterwards.
+---@param body function
+function LoopDash.wrap(body)
+	local humanoid = LoopDash.humanoid
+
+	LoopDash.setBusy(true)
+	LoopDash.active = true
+
+	local lock = humanoid:GetPropertyChangedSignal("AutoRotate"):Connect(function()
+		task.defer(function()
+			humanoid.AutoRotate = false
+		end)
+	end)
+
+	local ok, err = pcall(body)
+
+	lock:Disconnect()
+	LoopDash.active = false
+	LoopDash.setBusy(false)
+
+	if humanoid.Parent then
+		humanoid.AutoRotate = true
+	end
+
+	if not ok then
+		warn("Tech failed: " .. tostring(err))
+	end
+end
+
+---Press dash and wait for it to start: your ping, a beat, and the extra.
+---@param extra number?
+function LoopDash.begin(extra)
+	LoopDash.dash()
+	task.wait(LoopDash.ping() + 0.05 + (extra or 0))
+end
+
+---Run a step on a frame event for a set time, until the enemy no longer qualifies.
+---@param event string "Heartbeat" or "RenderStepped".
+---@param duration number
+---@param enemy Model
+---@param targetHumanoid Humanoid
+---@param step function
+function LoopDash.follow(event, duration, enemy, targetHumanoid, step)
+	local startAt = os.clock()
+	local stopped = false
+
+	local connection = runService[event]:Connect(function()
+		if not LoopDash.holds(enemy, targetHumanoid) then
+			stopped = true
+			return
+		end
+
+		step()
+	end)
+
+	repeat
+		task.wait()
+	until stopped or LoopDash.off or os.clock() - startAt >= duration
+
+	connection:Disconnect()
+end
+
+---Ask the server to drop your dash's velocity.
+function LoopDash.releaseDash()
+	local character = LoopDash.character
+	local communicate = character and character:FindFirstChild("Communicate")
+	local mover = character and character:FindFirstChild("moveme", true)
+
+	if not mover and getnilinstances then
+		for _, instance in ipairs(getnilinstances()) do
+			if instance.ClassName == "BodyVelocity" and instance.Name == "moveme" then
+				mover = instance
+				break
+			end
+		end
+	end
+
+	if communicate and mover then
+		pcall(function()
+			communicate:FireServer({ Goal = "delete bv", BV = mover })
+		end)
+	end
+end
+
+---Kiba: dash, then sit under and behind the enemy for 0.4 s.
+---@param enemy Model
+---@param targetRoot BasePart
+---@param targetHumanoid Humanoid
+function LoopDash.kiba(enemy, targetRoot, targetHumanoid)
+	LoopDash.wrap(function()
+		LoopDash.begin()
+		LoopDash.follow("Heartbeat", 0.4, enemy, targetHumanoid, function()
+			local position = targetRoot.Position
+			LoopDash.character:PivotTo(CFrame.new(position - Vector3.new(0, 3, 2), position))
+		end)
+	end)
+end
+
+---Lock On Dash: dash, then keep turning toward the enemy for 0.7 s.
+---@param enemy Model
+---@param targetRoot BasePart
+---@param targetHumanoid Humanoid
+function LoopDash.lockOn(enemy, targetRoot, targetHumanoid)
+	LoopDash.wrap(function()
+		LoopDash.begin()
+		LoopDash.follow("Heartbeat", 0.7, enemy, targetHumanoid, function()
+			LoopDash.aim(nil, targetRoot.Position, Settings.lockOnPrecision / 1000)
+		end)
+	end)
+end
+
+---Supa: dash, release the dash early, and stay at the same spot relative to the enemy while it is launched.
+---@param enemy Model
+---@param targetRoot BasePart
+---@param targetHumanoid Humanoid
+function LoopDash.supa(enemy, targetRoot, targetHumanoid)
+	LoopDash.wrap(function()
+		local delay = Settings.supaDelay / 100
+		LoopDash.begin()
+
+		task.spawn(function()
+			task.wait(math.max(0, delay - 0.2))
+			LoopDash.releaseDash()
+		end)
+
+		local offset = targetRoot.CFrame:PointToObjectSpace(LoopDash.root.Position)
+		LoopDash.follow(Settings.supaHeartbeat and "Heartbeat" or "RenderStepped", delay, enemy, targetHumanoid, function()
+			local position = targetRoot.Position
+			local place = targetRoot.CFrame:PointToWorldSpace(offset)
+			LoopDash.character:PivotTo(CFrame.lookAt(place, Vector3.new(position.X, place.Y + 1.5, position.Z), Vector3.new(0, 1, 0)))
+		end)
+	end)
+end
+
+---Supa v2: freeze in place, dash and release it, launch yourself up beside the enemy, and snap back to it for 0.2 s.
+---@param enemy Model
+---@param targetRoot BasePart
+function LoopDash.supaV2(enemy, targetRoot)
+	local character, humanoid, root = LoopDash.character, LoopDash.humanoid, LoopDash.root
+	local communicate = character:FindFirstChild("Communicate")
+
+	LoopDash.setBusy(true)
+
+	local saved = {
+		walkSpeed = humanoid.WalkSpeed,
+		jumpPower = humanoid.JumpPower,
+		platformStand = humanoid.PlatformStand,
+		autoRotate = humanoid.AutoRotate,
+	}
+	local pulse = nil
+
+	local ok, err = pcall(function()
+		humanoid.WalkSpeed = 0
+		humanoid.JumpPower = 0
+		humanoid.PlatformStand = true
+		humanoid.AutoRotate = false
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+
+		for _, object in ipairs(character:GetDescendants()) do
+			if object:IsA("BodyVelocity") or object:IsA("BodyPosition") or object:IsA("BodyGyro") or object:IsA("VectorForce")
+				or object:IsA("AlignPosition") or object:IsA("AlignOrientation") or object:IsA("LinearVelocity") or object:IsA("AngularVelocity") then
+				pcall(object.Destroy, object)
+			end
+		end
+
+		if communicate then
+			communicate:FireServer({ Dash = Enum.KeyCode.W, Key = Enum.KeyCode.Q, Goal = "KeyPress" })
+		end
+
+		LoopDash.releaseDash()
+		task.wait(0.2)
+
+		pulse = runService.Heartbeat:Connect(function()
+			local before = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, 150, 0)
+			humanoid.WalkSpeed = 0
+			runService.RenderStepped:Wait()
+			root.AssemblyLinearVelocity = before
+		end)
+
+		humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+
+		local tilt = math.rad(60)
+		root.CFrame = root.CFrame * CFrame.Angles(tilt, 0, 0)
+
+		local startedAt = os.clock()
+		local lifted = false
+		local baseY = targetRoot.Position.Y
+		local follow = nil
+
+		follow = runService.Heartbeat:Connect(function()
+			if targetRoot.Position.Y - baseY > 14 then
+				lifted = true
+			end
+
+			if lifted or os.clock() - startedAt >= 0.2 then
+				follow:Disconnect()
+				return
+			end
+
+			pcall(function()
+				root.CFrame = CFrame.new(targetRoot.Position - targetRoot.CFrame.LookVector * 0.3 + Vector3.new(0, 2.2, 0)) * CFrame.Angles(tilt, 0, 0)
+			end)
+		end)
+
+		repeat
+			task.wait()
+		until lifted or LoopDash.off or os.clock() - startedAt >= 0.2
+
+		follow:Disconnect()
+		root.CFrame = root.CFrame * CFrame.Angles(math.rad(5), math.rad(-25), math.rad(-15))
+		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end)
+
+	if pulse then
+		pulse:Disconnect()
+	end
+
+	pcall(function()
+		humanoid.WalkSpeed = saved.walkSpeed
+		humanoid.JumpPower = saved.jumpPower
+		humanoid.PlatformStand = saved.platformStand
+		humanoid.AutoRotate = saved.autoRotate
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end)
+
+	LoopDash.setBusy(false)
+
+	if not ok then
+		warn("Supa v2 failed: " .. tostring(err))
+	end
+end
+
+---Run a tech by name.
+---@param name string
+---@param enemy Model
+---@param targetRoot BasePart
+---@param targetHumanoid Humanoid
+function LoopDash.runTech(name, enemy, targetRoot, targetHumanoid)
+	if name == "Kiba" then
+		LoopDash.kiba(enemy, targetRoot, targetHumanoid)
+	elseif name == "Lock On Dash" then
+		LoopDash.lockOn(enemy, targetRoot, targetHumanoid)
+	elseif name == "Supa" then
+		LoopDash.supa(enemy, targetRoot, targetHumanoid)
+	elseif name == "Supa v2" then
+		LoopDash.supaV2(enemy, targetRoot)
+	else
+		LoopDash.run(enemy, targetRoot, targetHumanoid)
 	end
 end
 
@@ -2456,7 +2748,12 @@ function LoopDash.onTrack(track)
 			return
 		end
 
-		LoopDash.run(enemy, targetRoot, targetHumanoid)
+		-- An uppercut that connects leaves the enemy ragdolled; one that missed or was dodged does not.
+		if not enemy:FindFirstChild("Ragdoll") or targetHumanoid.Health <= 0 then
+			return
+		end
+
+		LoopDash.runTech(LoopDash.UPPERCUT_TECHS[Settings.uppercutTech], enemy, targetRoot, targetHumanoid)
 		return
 	end
 
@@ -2472,12 +2769,14 @@ function LoopDash.onTrack(track)
 		runService.Heartbeat:Wait()
 	until not character:FindFirstChildOfClass("ForceField") or os.clock() - startedAt >= LOOP_LETHAL_WAIT
 
-	task.wait(LOOP_LETHAL_SETTLE + Settings.loopLethalDelay / 1000)
+	-- Kiba waits a beat longer than Loop Dash v2 before it starts.
+	local tech = LoopDash.LETHAL_TECHS[Settings.lethalTech]
+	task.wait(LOOP_LETHAL_SETTLE + Settings.loopLethalDelay / 1000 + (tech == "Kiba" and 0.05 or 0))
 	if not LoopDash.stillValid(character, enemy) then
 		return
 	end
 
-	LoopDash.run(enemy, targetRoot, targetHumanoid)
+	LoopDash.runTech(tech, enemy, targetRoot, targetHumanoid)
 end
 
 ---Pick up a character's parts and listen to its animations.
@@ -2502,7 +2801,7 @@ function LoopDash.setup(character)
 	LoopDash.humanoid = humanoid
 	LoopDash.root = root
 	LoopDash.animator = animator
-	LoopDash.busy = false
+	LoopDash.setBusy(false)
 	LoopDash.hook = animator.AnimationPlayed:Connect(LoopDash.onTrack)
 end
 
@@ -2542,46 +2841,83 @@ function LoopDash.reset()
 	end
 
 	LoopDash.active = false
-	LoopDash.busy = false
+	LoopDash.setBusy(false)
 end
 
 -- Frame.
 
----Everything that happens in one frame, in order: movement, delayed answers, punches, then block itself.
+-- A step that errors is reported at most this often, so one broken feature does not flood the console.
+local FAULT_REPORT = 5
+
+---Run one step of the frame on its own, so an error in it cannot stop the steps after it.
+---@param name string
+---@param step function
+---@param ... any
+function Stage1Low.guard(name, step, ...)
+	local ok, err = pcall(step, ...)
+	if ok then
+		return
+	end
+
+	Stage1Low.faults = Stage1Low.faults or {}
+	local now = os.clock()
+	if now - (Stage1Low.faults[name] or -FAULT_REPORT) >= FAULT_REPORT then
+		Stage1Low.faults[name] = now
+		warn("Stage1Low: " .. name .. " failed: " .. tostring(err))
+	end
+end
+
+---Everything that happens in one frame, in order: movement, delayed answers, punches, then block itself. Each step
+---runs on its own, and block is always settled last.
 ---@param now number
 local function tick(now)
-	watchHealth(now)
+	local guard = Stage1Low.guard
+
+	guard("health", watchHealth, now)
 
 	local myPos = getSelf()
 
 	if myPos and Settings.sideM1 then
-		scanMotion(now, myPos)
+		guard("side dash scan", scanMotion, now, myPos)
 	end
 
 	if Settings.sideM1 then
-		processPending(now)
+		guard("side dash M1", processPending, now)
 	elseif #pending > 0 then
 		table.clear(pending)
 	end
 
-	local punches = Consec.list
-	for index = #punches, 1, -1 do
-		local entry = punches[index]
-		if not myPos or stepConsec(entry, now, myPos) then
-			table.remove(punches, index)
-			Block.cut(entry, now)
+	guard("consecutive block", function()
+		local punches = Consec.list
+		for index = #punches, 1, -1 do
+			local entry = punches[index]
+			if not myPos or stepConsec(entry, now, myPos) then
+				table.remove(punches, index)
+				Block.cut(entry, now)
+			end
 		end
-	end
+	end)
+
+	guard("front dash block", function()
+		local dashes = Stage1Low.Front.list
+		for index = #dashes, 1, -1 do
+			local entry = dashes[index]
+			if not Settings.frontDashBlock or not myPos or Stage1Low.Front.step(entry, now, myPos) then
+				table.remove(dashes, index)
+				Block.cut(entry, now)
+			end
+		end
+	end)
 
 	if Settings.shoveM1 then
-		processShove(now)
+		guard("shove M1", processShove, now)
 	elseif #Shove.list > 0 then
 		table.clear(Shove.list)
 	end
 
-	AutoBlock.step(now, myPos)
+	guard("auto block", AutoBlock.step, now, myPos)
 
-	Block.update(now)
+	guard("block", Block.update, now)
 end
 
 ---Poll, then everything that happens in the frame.
@@ -2589,10 +2925,155 @@ end
 function Stage1Low.runFrame(now)
 	local eventsSilent = Enemies.eventFinds == 0 and Enemies.pollFinds > 2
 	if now - Enemies.pollAt >= (eventsSilent and 0 or POLL_INTERVAL) then
-		Enemies.poll(now)
+		Stage1Low.guard("enemy poll", Enemies.poll, now)
 	end
 
 	tick(now)
+end
+
+-- M1 Reach.
+
+-- TSB resolves a melee hit against character hitboxes, and a box that is turned (about 45 degrees, say) overlaps
+-- another box differently without being any bigger. The only hitbox information the client can read is the
+-- HumanoidRootPart of each character: its Size and its CFrame (position and orientation). That box, ours and theirs,
+-- is what is measured here. Nothing about the server's own hitbox is assumed beyond that.
+--
+-- On the player's M1 input: find the opponent whose box is nearest to ours, and when the gap between the two boxes is
+-- inside Flick Distance, flick the screen to that box. The distance only decides whether the flick happens; how it
+-- moves (brief, once, straight to the box) is fixed.
+Stage1Low.Reach = { name = "Stage1LowM1Reach", running = false, startedAt = 0, FLICK_TIME = 0.07 }
+
+---The point of a part's box closest to a point.
+---@param part BasePart
+---@param point Vector3
+---@return Vector3
+function Stage1Low.Reach.closest(part, point)
+	local inside = part.CFrame:PointToObjectSpace(point)
+	local half = part.Size * 0.5
+	return part.CFrame:PointToWorldSpace(Vector3.new(
+		math.clamp(inside.X, -half.X, half.X),
+		math.clamp(inside.Y, -half.Y, half.Y),
+		math.clamp(inside.Z, -half.Z, half.Z)
+	))
+end
+
+---The gap between two boxes, and the point on the second one that is nearest to the first. Each box's nearest point
+---to the other's is found a few times over, so turned boxes are measured corner to face, not middle to middle.
+---@param ours BasePart
+---@param theirs BasePart
+---@return number, Vector3
+function Stage1Low.Reach.gap(ours, theirs)
+	local point = theirs.Position
+	local near = point
+	for _ = 1, 3 do
+		local mine = Stage1Low.Reach.closest(ours, point)
+		near = Stage1Low.Reach.closest(theirs, mine)
+		point = near
+	end
+
+	return (near - Stage1Low.Reach.closest(ours, near)).Magnitude, near
+end
+
+---The opponent whose hitbox is nearest, if its gap is inside Flick Distance. The local player is never an enemy
+---record, so it is never chosen. Ties go to the nearer box, and everyone is measured at the moment of the click.
+---@return table?, Vector3?
+function Stage1Low.Reach.target()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return nil
+	end
+
+	local best, bestPoint, bestGap = nil, nil, Settings.flickDistance
+	for _, record in pairs(Enemies.byModel) do
+		local box = record.root
+		if record.ready and record.alive and box and box.Parent and record.humanoid.Health > 0 then
+			local gap, point = Stage1Low.Reach.gap(root, box)
+			if gap <= bestGap then
+				best, bestPoint, bestGap = record, point, gap
+			end
+		end
+	end
+
+	return best, bestPoint
+end
+
+---Flick the screen to the opponent's hitbox. The box is read again every frame, so a moving opponent is followed
+---for the few frames the flick lasts.
+---@param record table
+function Stage1Low.Reach.flick(record)
+	local state = Stage1Low.Reach
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local start = camera.CFrame.LookVector
+	local startedAt = os.clock()
+	state.running = true
+	state.startedAt = startedAt
+	pcall(runService.UnbindFromRenderStep, runService, state.name)
+
+	runService:BindToRenderStep(state.name, Enum.RenderPriority.Camera.Value + 1, function()
+		local current = workspace.CurrentCamera
+		local character = localPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local box = record.root
+		local progress = math.clamp((os.clock() - startedAt) / state.FLICK_TIME, 0, 1)
+
+		if current and root and record.alive and box and box.Parent then
+			local _, point = state.gap(root, box)
+			local wanted = point - current.CFrame.Position
+			local axis = start:Cross(wanted)
+			if wanted.Magnitude > 0.01 and axis.Magnitude > 1e-4 then
+				wanted = wanted.Unit
+				local full = math.acos(math.clamp(start:Dot(wanted), -1, 1))
+				local eased = 1 - (1 - progress) ^ 3
+				local direction = CFrame.fromAxisAngle(axis.Unit, full * eased):VectorToWorldSpace(start)
+				current.CFrame = CFrame.lookAt(current.CFrame.Position, current.CFrame.Position + direction)
+			end
+		else
+			progress = 1
+		end
+
+		if progress >= 1 then
+			state.running = false
+			runService:UnbindFromRenderStep(state.name)
+		end
+	end)
+end
+
+---One M1 input, one check. An M1 that comes while a flick is still running is the same moment, and is skipped.
+---The game binds its own M1 to the mouse button, which marks the click as taken, so that flag is not used; clicks
+---are ignored only while the menu is open (they are for the menu then) or a text box has the keyboard.
+function Stage1Low.Reach.bind()
+	table.insert(connections, userInputService.InputBegan:Connect(function(input)
+		local state = Stage1Low.Reach
+		if not Settings.m1Reach or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+
+		if state.running and os.clock() - state.startedAt < 0.3 then
+			return
+		end
+
+		if (Stage1Low.window and Stage1Low.window.Visible) or userInputService:GetFocusedTextBox() then
+			return
+		end
+
+		local record = Stage1Low.Reach.target()
+		if record then
+			Stage1Low.Reach.flick(record)
+		end
+	end))
+end
+
+---Let go of the camera, for unloading.
+function Stage1Low.Reach.shutdown()
+	if Stage1Low.Reach.running then
+		Stage1Low.Reach.running = false
+		pcall(runService.UnbindFromRenderStep, runService, Stage1Low.Reach.name)
+	end
 end
 
 -- GUI.
@@ -2980,6 +3461,42 @@ local function slider(body, title, subtitle, key, minimum, maximum, step, format
 	end))
 end
 
+---A row with a button that steps through a list; the setting holds the position.
+---@param body Frame
+---@param title string
+---@param subtitle string?
+---@param key string
+---@param names string[]
+function Ui.cycle(body, title, subtitle, key, names)
+	local frame = row(body, title, subtitle, 156)
+	local button = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(130, 26),
+		BackgroundColor3 = TRACK,
+		Text = "",
+		TextColor3 = TEXT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		AutoButtonColor = true,
+	}, frame)
+	corner(button, 6)
+
+	bind(function()
+		button.Text = names[Settings[key]] or names[1]
+	end)
+
+	table.insert(connections, button.Activated:Connect(function()
+		if locked(button) then
+			return
+		end
+
+		Settings[key] = Settings[key] % #names + 1
+		refreshAll()
+		saveConfig()
+	end))
+end
+
 ---A row with a value on the right that follows a function; the function may also return a color.
 ---@param body Frame
 ---@param title string
@@ -3280,6 +3797,24 @@ local function buildMenu()
 	end)
 	slider(shoveGroup, "Delay", nil, "shoveDelay", 50, 400, 5, milliseconds)
 
+	local frontBody = section(combat, 1, "Front Dash Block")
+	toggle(frontBody, "Front Dash Block", "Block a front dash that is coming at you", "frontDashBlock")
+	local frontGroup = group(frontBody, function()
+		return Settings.frontDashBlock
+	end)
+	slider(frontGroup, "Range", "How close the dash must be to be blocked", "frontDashRange", 3, 30, 1, studs)
+	slider(frontGroup, "Max hold", "Inf holds until the dash ends", "frontDashHold", 500, 3000, 100, function(value)
+		return value >= 3000 and "Inf" or milliseconds(value)
+	end)
+	toggle(frontGroup, "M1 on end", "M1 just before the dash ends, which lets go of block", "frontDashM1")
+
+	local reachBody = section(combat, 2, "M1 Reach")
+	toggle(reachBody, "M1 Reach", "M1-triggered hitbox-orientation assistance", "m1Reach")
+	local reachGroup = group(reachBody, function()
+		return Settings.m1Reach
+	end)
+	slider(reachGroup, "Flick Distance", "How far the opponent's hitbox can be", "flickDistance", 0, 30, 1, studs)
+
 	local consecBody = section(combat, 2, "Consecutive Block")
 	toggle(consecBody, "Consecutive Block", "Block a set of punches until its last one", "consecBlock")
 	local consecGroup = group(consecBody, function()
@@ -3301,13 +3836,27 @@ local function buildMenu()
 	local loopGroup = group(loopBody, function()
 		return Settings.loopDash
 	end)
-	toggle(loopGroup, "Uppercut trigger", "Start the dash after your uppercut", "loopUppercut")
-	toggle(loopGroup, "Lethal trigger", "Start the dash after Lethal Whirlwind Stream, once its ForceField ends", "loopLethal")
+	toggle(loopGroup, "Uppercut trigger", "Run the tech after your uppercut", "loopUppercut")
+	Ui.cycle(loopGroup, "Uppercut tech", "What the uppercut trigger runs", "uppercutTech", LoopDash.UPPERCUT_TECHS)
+	toggle(loopGroup, "Lethal trigger", "Run the tech after Lethal Whirlwind Stream, once its ForceField ends", "loopLethal")
+	Ui.cycle(loopGroup, "Lethal tech", "What the Lethal trigger runs", "lethalTech", LoopDash.LETHAL_TECHS)
 	slider(loopGroup, "Lethal pre-delay", "Extra wait after the ForceField ends", "loopLethalDelay", 0, 200, 10, milliseconds)
 	slider(loopGroup, "Precision", "How much of each turn toward the enemy is taken", "loopPrecision", 1, 100, 1, percent)
 	slider(loopGroup, "First flick angle", "Turn before the dash", "loopFlick", 0, 360, 1, degrees)
 	slider(loopGroup, "Second flick delay", "Extra wait before the turn tracking", "loopDelay", 0, 100, 10, milliseconds)
 	toggle(loopGroup, "Jump", "Jump just before the dash", "loopJump")
+
+	local techBody = section(macros, 2, "Tech settings")
+	local techGroup = group(techBody, function()
+		return Settings.loopDash
+	end)
+	slider(techGroup, "Lock On precision", "How tightly Lock On Dash turns to the enemy", "lockOnPrecision", 1, 100, 1, function(value)
+		return tostring(value)
+	end)
+	toggle(techGroup, "Supa heartbeat", "Follow on Heartbeat instead of RenderStepped", "supaHeartbeat")
+	slider(techGroup, "Supa hit delay", "How long Supa follows the enemy", "supaDelay", 1, 30, 1, function(value)
+		return string.format("%.2f s", value / 100)
+	end)
 
 	-- Whitelist: players the features ignore.
 	local whitelist = addPage("Whitelist")
@@ -3512,6 +4061,8 @@ function Stage1Low.detach()
 	Enemies.unbind()
 	table.clear(pending)
 	table.clear(Consec.list)
+	table.clear(Stage1Low.Front.list)
+	Stage1Low.Reach.shutdown()
 	table.clear(Shove.list)
 	Endlag.reset()
 	LoopDash.reset()
@@ -3557,6 +4108,7 @@ local function initialize()
 	Whitelist.start()
 	Endlag.start()
 	LoopDash.start()
+	Stage1Low.Reach.bind()
 	table.insert(connections, runService.Heartbeat:Connect(onHeartbeat))
 
 	-- Reading the enemies at the start of the frame answers a dash up to a frame sooner.
